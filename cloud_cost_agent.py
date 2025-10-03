@@ -1,11 +1,12 @@
 """Cloud Cost Optimization Agent - Agentic Implementation with Google ADK and Ultrathink."""
 
+import argparse
 import asyncio
 import json
 import logging
-import argparse
+import os
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Any, Dict, Optional
 
 import structlog
 from agents import OrchestratorAgent
@@ -45,16 +46,24 @@ class CloudCostOptimizationAgent:
         project_id: Optional[str] = None,
         location: str = "us-central1",
         simulation_mode: bool = True,
-        memory_path: str = "./memory"
+        memory_path: str = "./memory",
+        google_api_key: Optional[str] = None,
     ):
         self.logger = structlog.get_logger().bind(component="main_agent")
         self.simulation_mode = simulation_mode
-        
+
+        self.google_api_key = google_api_key or os.environ.get("GOOGLE_API_KEY")
+        if not self.google_api_key:
+            raise ValueError(
+                "GOOGLE_API_KEY is not set. Export GOOGLE_API_KEY or pass --google-api-key when running."
+            )
+
         # Initialize orchestrator (which manages all other agents)
         self.orchestrator = OrchestratorAgent(
             project_id=project_id,
             location=location,
-            memory_path=memory_path
+            memory_path=memory_path,
+            google_api_key=self.google_api_key
         )
         
         # Set simulation mode for executor
@@ -165,6 +174,7 @@ async def main() -> None:
     parser.add_argument("--project-id", help="Google Cloud project ID")
     parser.add_argument("--location", default="us-central1", help="Google Cloud location")
     parser.add_argument("--memory-path", default="./memory", help="Path for agent memory storage")
+    parser.add_argument("--google-api-key", help="Google AI Studio API key (falls back to GOOGLE_API_KEY env var)")
     parser.add_argument("--log-level", default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR"],
                        help="Logging level")
     
@@ -174,13 +184,17 @@ async def main() -> None:
     setup_logging(args.log_level)
     logger = structlog.get_logger().bind(component="main")
     
-    # Initialize agent
-    agent = CloudCostOptimizationAgent(
-        project_id=args.project_id,
-        location=args.location,
-        simulation_mode=args.simulation,
-        memory_path=args.memory_path
-    )
+    try:
+        agent = CloudCostOptimizationAgent(
+            project_id=args.project_id,
+            location=args.location,
+            simulation_mode=args.simulation,
+            memory_path=args.memory_path,
+            google_api_key=args.google_api_key,
+        )
+    except ValueError as exc:
+        logger.error("Failed to initialize Cloud Cost Optimization Agent", error=str(exc))
+        return
     
     try:
         if args.mode == "single":
@@ -236,8 +250,9 @@ async def run_interactive_mode(agent: CloudCostOptimizationAgent, logger) -> Non
     print("  5. approve   - Approve/reject an action")
     print("  6. workflows - Manage workflows")
     print("  7. sim-mode  - Toggle simulation mode")
-    print("  8. start     - Start continuous mode")
-    print("  9. stop      - Stop continuous mode")
+    print("  8. history   - Show recent analyzer reasoning")
+    print("  9. start     - Start continuous mode")
+    print("  0. stop      - Stop continuous mode")
     print("  h. help      - Show this help")
     print("  q. quit      - Exit")
     print()
@@ -245,6 +260,7 @@ async def run_interactive_mode(agent: CloudCostOptimizationAgent, logger) -> Non
     continuous_running = False
     
     while True:
+        command = None
         try:
             if continuous_running:
                 print(f"[CONTINUOUS MODE] ", end="")
@@ -337,7 +353,30 @@ async def run_interactive_mode(agent: CloudCostOptimizationAgent, logger) -> Non
                 agent.set_simulation_mode(new_mode)
                 print(f"Simulation mode: {current} → {new_mode}")
                 
-            elif command in ["8", "start"]:
+            elif command in ["8", "history", "reasoning"]:
+                history = agent.orchestrator.analyzer_agent.memory.get_history("ultrathink_results", limit=3)
+                if not history:
+                    print("No reasoning history available yet.")
+                else:
+                    print("\n🧠 Recent Analyzer Reasoning")
+                    print("-" * 40)
+                    for idx, entry in enumerate(reversed(history), 1):
+                        ts = entry.get("timestamp", "unknown time")
+                        result = entry.get("value", {})
+                        final_decision = result.get("final_decision", {})
+                        confidence = result.get("confidence_score", "N/A")
+                        print(f"[{idx}] {ts}")
+                        print(f"   Confidence: {confidence}")
+                        if isinstance(final_decision, dict):
+                            summary = final_decision.get("final_decision") or final_decision.get("justification")
+                            if summary:
+                                print(f"   Summary: {summary}")
+                            actions = final_decision.get("action_plan")
+                            if actions:
+                                print(f"   Actions: {actions}")
+                        print()
+
+            elif command in ["9", "start"]:
                 if not continuous_running:
                     print("Starting continuous mode...")
                     await agent.start()
@@ -346,7 +385,7 @@ async def run_interactive_mode(agent: CloudCostOptimizationAgent, logger) -> Non
                 else:
                     print("Already running in continuous mode")
                     
-            elif command in ["9", "stop"]:
+            elif command in ["0", "stop"]:
                 if continuous_running:
                     print("Stopping continuous mode...")
                     await agent.stop()
@@ -364,13 +403,20 @@ async def run_interactive_mode(agent: CloudCostOptimizationAgent, logger) -> Non
                 print("  5/approve  - Approve/reject an action")
                 print("  6/workflows- Manage workflows")
                 print("  7/sim-mode - Toggle simulation mode")
-                print("  8/start    - Start continuous mode")
-                print("  9/stop     - Stop continuous mode")
+                print("  8/history  - Show recent analyzer reasoning")
+                print("  9/start    - Start continuous mode")
+                print("  0/stop     - Stop continuous mode")
                 print("  q/quit     - Exit")
                 
             else:
                 print(f"Unknown command: {command}. Type 'h' for help.")
                 
+        except EOFError:
+            logger.info("Interactive input closed; exiting")
+            if continuous_running:
+                await agent.stop()
+            print("\nGoodbye! 👋")
+            break
         except KeyboardInterrupt:
             if continuous_running:
                 await agent.stop()

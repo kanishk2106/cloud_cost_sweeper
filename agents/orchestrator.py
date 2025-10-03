@@ -58,11 +58,19 @@ class OrchestratorAgent(BaseAgent):
         **kwargs
     ):
         super().__init__(agent_id, **kwargs)
-        
+
+        shared_agent_kwargs = {
+            "memory_path": kwargs.get("memory_path", "./memory"),
+            "model_name": kwargs.get("model_name", self.model_name),
+            "google_api_key": self.google_api_key,
+            "project_id": kwargs.get("project_id"),
+            "location": kwargs.get("location", "us-central1"),
+        }
+
         # Initialize sub-agents
-        self.monitor_agent = MonitorAgent(memory_path=kwargs.get("memory_path", "./memory"))
-        self.analyzer_agent = AnalyzerAgent(memory_path=kwargs.get("memory_path", "./memory"))
-        self.executor_agent = ExecutorAgent(memory_path=kwargs.get("memory_path", "./memory"))
+        self.monitor_agent = MonitorAgent(**shared_agent_kwargs)
+        self.analyzer_agent = AnalyzerAgent(**shared_agent_kwargs)
+        self.executor_agent = ExecutorAgent(**shared_agent_kwargs)
         
         # Workflow management
         self.workflows: Dict[str, OptimizationWorkflow] = {}

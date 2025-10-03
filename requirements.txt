@@ -1,14 +1,10 @@
-# Google Agent Development Kit
-adk-python>=0.1.0
-
 # AWS SDK
 boto3>=1.35.0
 botocore>=1.35.0
 
-# Google Cloud
-google-cloud-core>=2.4.1
-google-cloud-storage>=2.10.0
-google-auth>=2.23.4
+# Google AI Studio (Gemini)
+google-generativeai>=0.5.0
+langchain-google-genai>=1.0.0
 
 # Async support
 asyncio
@@ -36,4 +32,3 @@ pytest-asyncio>=0.21.0
 
 # Optional: LangChain integration
 langchain>=0.0.300
-langchain-google-vertexai>=1.0.0

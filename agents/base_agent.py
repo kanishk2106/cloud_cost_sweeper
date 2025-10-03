@@ -3,15 +3,17 @@
 import asyncio
 import json
 import logging
+import os
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone
-from typing import Dict, List, Any, Optional, Union
 from pathlib import Path
+from typing import Any, Dict, List, Optional
 
 import structlog
-from google.cloud import aiplatform
-from langchain_google_vertexai import ChatVertexAI
+import google.generativeai as genai
+from langchain_google_genai import ChatGoogleGenerativeAI
 
 
 @dataclass
@@ -115,24 +117,32 @@ class BaseAgent(ABC):
     def __init__(
         self,
         agent_id: str,
-        model_name: str = "gemini-2.0-flash-exp",
-        project_id: Optional[str] = None,
-        location: str = "us-central1",
-        memory_path: str = "./memory"
+        model_name: Optional[str] = None,
+        project_id: Optional[str] = None,  # retained for compatibility
+        location: str = "us-central1",  # retained for compatibility
+        memory_path: str = "./memory",
+        google_api_key: Optional[str] = None,
     ):
         self.agent_id = agent_id
         self.logger = structlog.get_logger().bind(agent_id=agent_id)
         self.memory = AgentMemory(agent_id, memory_path)
-        
-        # Initialize Vertex AI
-        if project_id:
-            aiplatform.init(project=project_id, location=location)
-        
+
+        # Resolve Google AI Studio API key (Google API key)
+        self.google_api_key = google_api_key or os.environ.get("GOOGLE_API_KEY")
+        if not self.google_api_key:
+            raise ValueError(
+                "GOOGLE_API_KEY is not set. Provide a Google AI Studio API key via the "
+                "google_api_key argument or the environment variable GOOGLE_API_KEY."
+            )
+
+        self.model_name = self._resolve_model_name(model_name)
+
         # Initialize LLM for Ultrathink reasoning
-        self.llm = ChatVertexAI(
-            model_name=model_name,
-            max_tokens=32000,  # Ultrathink token budget
-            temperature=0.1
+        self.llm = ChatGoogleGenerativeAI(
+            model=self.model_name,
+            max_output_tokens=8192,
+            temperature=0.1,
+            api_key=self.google_api_key,
         )
         
         self.state = AgentState(
@@ -143,7 +153,55 @@ class BaseAgent(ABC):
         )
         
         self._load_state()
-    
+
+    def _resolve_model_name(self, override: Optional[str]) -> str:
+        """Determine which Gemini model to use, preferring overrides and available models."""
+        candidate = override or os.environ.get("GEMINI_MODEL")
+        if candidate:
+            return self._normalize_model_name(candidate)
+
+        return self._auto_select_model()
+
+    def _normalize_model_name(self, name: str) -> str:
+        normalized = name.strip()
+        if not normalized.lower().startswith("models/"):
+            normalized = f"models/{normalized}"
+        return normalized
+
+    def _auto_select_model(self) -> str:
+        """Auto-select the best available Gemini model accessible with the API key."""
+        preferred_order = [
+            "models/gemini-2.5-pro",
+            "models/gemini-2.5-flash",
+            "models/gemini-pro-latest",
+            "models/gemini-flash-latest",
+            "models/gemini-pro",
+            "models/gemini-flash",
+        ]
+
+        try:
+            genai.configure(api_key=self.google_api_key)
+            available_models = {model.name for model in genai.list_models()}
+        except Exception as exc:  # pragma: no cover - network dependent
+            self.logger.warning(
+                "Unable to enumerate Gemini models; using default",
+                error=str(exc),
+            )
+            return preferred_order[0]
+
+        for preferred in preferred_order:
+            if preferred in available_models:
+                return preferred
+
+        # Fallback: attempt to match by suffix in case API omits the prefix
+        for preferred in preferred_order:
+            suffix = preferred.split("/", 1)[-1]
+            for available in available_models:
+                if available.endswith(suffix):
+                    return available
+
+        return preferred_order[0]
+
     def _load_state(self) -> None:
         """Load agent state from memory."""
         state_data = self.memory.retrieve("agent_state")
@@ -232,21 +290,13 @@ class BaseAgent(ABC):
         }}
         """
         
-        try:
-            synthesis_response = await self.llm.ainvoke(synthesis_prompt)
-            final_decision = json.loads(synthesis_response.content)
-        except Exception as e:
-            self.logger.error("Failed to synthesize reasoning paths", error=str(e))
-            final_decision = {
-                "final_decision": "Unable to synthesize - using primary path",
-                "confidence_score": 0.5,
-                "error": str(e)
-            }
+        synthesis_response = await self.llm.ainvoke(synthesis_prompt)
+        final_decision = self._parse_json_response(synthesis_response.content)
         
         # Calculate total reasoning tokens (approximation)
-        total_tokens = sum(len(path["reasoning"]) // 4 for path in reasoning_paths)
+        total_tokens = sum(len(path.get("reasoning", "")) // 4 for path in reasoning_paths)
         total_tokens += len(synthesis_response.content) // 4 if 'synthesis_response' in locals() else 0
-        
+
         result = UltrathinkResult(
             primary_path=reasoning_paths[0] if reasoning_paths else {},
             alternative_paths=reasoning_paths[1:] if len(reasoning_paths) > 1 else [],
@@ -307,12 +357,66 @@ class BaseAgent(ABC):
             llm_status = "healthy" if "OK" in test_response.content else "degraded"
         except Exception as e:
             llm_status = f"error: {str(e)}"
-        
+
         return {
             "agent_id": self.agent_id,
             "status": "healthy" if llm_status == "healthy" else "degraded",
             "llm_status": llm_status,
-            "memory_accessible": self.memory_file.exists(),
+            "memory_accessible": self.memory.memory_file.exists(),
             "last_execution": self.state.last_execution,
-            "timestamp": datetime.now(timezone.utc).isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+
+    def _parse_json_response(self, raw_content: Optional[str]) -> Dict[str, Any]:
+        """Best-effort parsing of LLM JSON output with helpful fallbacks."""
+        content = (raw_content or "").strip()
+        if not content:
+            self.logger.error("LLM returned empty response to JSON prompt")
+            return {
+                "final_decision": "Unable to synthesize - empty response",
+                "confidence_score": 0.0,
+                "error": "empty_response",
+            }
+
+        # Try direct JSON parse first
+        try:
+            return json.loads(content)
+        except json.JSONDecodeError:
+            pass
+
+        # Attempt to extract JSON from markdown/code fences
+        json_candidate = self._extract_json_block(content)
+        if json_candidate:
+            try:
+                return json.loads(json_candidate)
+            except json.JSONDecodeError:
+                self.logger.warning(
+                    "Failed to parse JSON from extracted block",
+                    preview=json_candidate[:200],
+                )
+
+        self.logger.error(
+            "LLM response was not valid JSON",
+            preview=content[:200],
+        )
+        return {
+            "final_decision": "Unable to synthesize - invalid JSON",
+            "confidence_score": 0.0,
+            "raw_response": content,
+            "error": "invalid_json",
+        }
+
+    @staticmethod
+    def _extract_json_block(content: str) -> Optional[str]:
+        """Extract JSON-looking block from a larger response."""
+        fence_pattern = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+        match = fence_pattern.search(content)
+        if match:
+            return match.group(1).strip()
+
+        brace_pattern = re.compile(r"\{[\s\S]*\}")
+        match = brace_pattern.search(content)
+        if match:
+            return match.group(0).strip()
+
+        return None

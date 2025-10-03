@@ -77,7 +77,9 @@ class MonitorAgent(BaseAgent):
                 "status": "success",
                 "metrics_collected": len(metrics),
                 "anomalies_detected": len(anomalies),
-                "next_check": datetime.now(timezone.utc) + timedelta(seconds=self.monitoring_interval)
+                "next_check": (
+                    datetime.now(timezone.utc) + timedelta(seconds=self.monitoring_interval)
+                ).isoformat()
             }
             
         except Exception as e:
@@ -260,17 +262,27 @@ class MonitorAgent(BaseAgent):
             buckets = s3.list_buckets()
             bucket_metrics = []
             
+            exceptions = getattr(s3, "exceptions", None)
+
             for bucket in buckets['Buckets']:
                 bucket_name = bucket['Name']
                 
                 # Check lifecycle configuration
-                has_lifecycle = True
+                has_lifecycle: Optional[bool] = None
                 try:
                     s3.get_bucket_lifecycle_configuration(Bucket=bucket_name)
-                except s3.exceptions.NoSuchLifecycleConfiguration:
-                    has_lifecycle = False
-                except Exception:
-                    has_lifecycle = None  # Unknown
+                    has_lifecycle = True
+                except Exception as error:
+                    if exceptions and isinstance(error, getattr(exceptions, "NoSuchLifecycleConfiguration", tuple())):
+                        has_lifecycle = False
+                    elif "NoSuchLifecycleConfiguration" in str(error):
+                        has_lifecycle = False
+                    else:
+                        self.logger.warning(
+                            "Unable to determine lifecycle configuration",
+                            bucket=bucket_name,
+                            error=str(error),
+                        )
                 
                 bucket_metrics.append({
                     "bucket_name": bucket_name,

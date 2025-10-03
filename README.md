@@ -47,7 +47,7 @@ Cloud Cost Optimization Agent System
 
 - **Python 3.11+** (3.13+ recommended)
 - **AWS Account** with appropriate permissions
-- **Google Cloud Project** (optional, for Vertex AI features)
+- **Google AI Studio API key** (set `GOOGLE_API_KEY` for Gemini reasoning)
 - **4GB+ RAM** for full agent operation
 
 ### Installation
@@ -70,9 +70,14 @@ AWS_ACCESS_KEY_ID=your_access_key_here
 AWS_SECRET_ACCESS_KEY=your_secret_key_here
 AWS_DEFAULT_REGION=us-east-1
 
-# Optional: Google Cloud configuration
+# Google AI Studio key for reasoning
+GOOGLE_API_KEY=your-gemini-api-key
+
+# Optional: additional Google Cloud configuration
 GOOGLE_CLOUD_PROJECT=your-project-id
 GOOGLE_CLOUD_REGION=us-central1
+# Optional: override default Gemini model (defaults to gemini-2.5-pro)
+GEMINI_MODEL=gemini-pro
 ```
 
 ### Usage Modes
@@ -237,7 +242,9 @@ python cloud_cost_agent.py --mode continuous --simulation --log-level DEBUG
 | `AWS_ACCESS_KEY_ID` | ✅ | AWS access key | - |
 | `AWS_SECRET_ACCESS_KEY` | ✅ | AWS secret key | - |
 | `AWS_DEFAULT_REGION` | ❌ | Primary AWS region | us-east-1 |
-| `GOOGLE_CLOUD_PROJECT` | ❌ | GCP project for Vertex AI | - |
+| `GOOGLE_API_KEY` | ✅ | Google AI Studio key for Gemini reasoning | - |
+| `GEMINI_MODEL` | ❌ | Override Gemini model (default `gemini-2.5-pro`) | `gemini-2.5-pro` |
+| `GOOGLE_CLOUD_PROJECT` | ❌ | Optional GCP project for advanced integrations | - |
 | `SIMULATION_MODE` | ❌ | Enable simulation mode | true |
 | `LOG_LEVEL` | ❌ | Logging verbosity | INFO |
 | `MEMORY_PATH` | ❌ | Agent memory storage | ./memory |

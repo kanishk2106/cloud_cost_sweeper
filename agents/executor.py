@@ -118,191 +118,73 @@ class ExecutorAgent(BaseAgent):
         
         self.logger.info("Processing recommendations for execution", count=len(recommendations))
         
-        try:
-            # Create execution plans
-            execution_plans = await self._create_execution_plans(recommendations)
+        safe_plans: List[ExecutionPlan] = []
+        risky_plans: List[ExecutionPlan] = []
+        approvals_needed = 0
+        
+        for rec in recommendations:
+            plan = self._create_execution_plan(rec)
+            if plan.requires_approval:
+                approvals_needed += 1
+                self.pending_approvals[plan.action_id] = plan
+                self.logger.info("Action requires approval", action_id=plan.action_id, savings=plan.estimated_savings)
+                continue
             
-            # Execute safe actions automatically
-            safe_actions = [plan for plan in execution_plans if not plan.requires_approval]
-            auto_results = await self._execute_safe_actions(safe_actions)
-            
-            # Request approval for higher-risk actions
-            approval_actions = [plan for plan in execution_plans if plan.requires_approval]
-            approval_results = await self._request_approvals(approval_actions)
-            
-            result = {
-                "execution_timestamp": datetime.now(timezone.utc).isoformat(),
-                "total_plans": len(execution_plans),
-                "safe_actions_executed": len(auto_results),
-                "actions_pending_approval": len(approval_results),
-                "simulation_mode": self.simulation_mode,
-                "auto_execution_results": auto_results,
-                "approval_requests": approval_results,
-                "total_estimated_savings": sum(plan.estimated_savings for plan in execution_plans)
-            }
-            
-            self.memory.store("latest_execution", result)
-            self.memory.append_to_history("executions", result)
-            
-            # Notify orchestrator
-            if auto_results or approval_results:
-                await self.communicate(
-                    f"Execution complete: {len(auto_results)} actions executed, {len(approval_results)} awaiting approval",
-                    target_agent="orchestrator_agent"
-                )
-            
-            self.update_metrics({
-                "actions_executed": len(auto_results),
-                "approvals_requested": len(approval_results),
-                "estimated_savings": result["total_estimated_savings"]
-            })
-            
-            return result
-            
-        except Exception as e:
-            self.logger.error("Execution failed", error=str(e))
-            return {"error": str(e)}
+            if plan.risk_level == "safe":
+                safe_plans.append(plan)
+            else:
+                risky_plans.append(plan)
+        
+        # Execute safe plans immediately
+        executed_results = []
+        if safe_plans:
+            executed_results = await self._execute_safe_actions(safe_plans)
+        
+        # Risky plans might require additional approvals or scheduling
+        for plan in risky_plans:
+            self.pending_approvals[plan.action_id] = plan
+            approvals_needed += 1
+        
+        total_savings = sum(result.get("actual_savings", 0) for result in executed_results)
+        
+        self.memory.append_to_history("executions", {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "executed": [plan.to_dict() for plan in safe_plans],
+            "pending_approvals": [plan.to_dict() for plan in self.pending_approvals.values()],
+            "results": executed_results,
+            "total_savings": total_savings
+        })
+        
+        return {
+            "executed_actions": executed_results,
+            "pending_approvals": len(self.pending_approvals),
+            "total_savings": total_savings,
+            "message": f"Executed {len(executed_results)} actions, {approvals_needed} pending approvals"
+        }
     
-    async def _create_execution_plans(self, recommendations: List[Dict[str, Any]]) -> List[ExecutionPlan]:
-        """Create detailed execution plans for recommendations."""
-        plans = []
+    def _create_execution_plan(self, recommendation: Dict[str, Any]) -> ExecutionPlan:
+        """Convert a recommendation into an executable plan."""
+        action_id = f"action_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{len(self.active_executions)}"
         
-        for i, rec in enumerate(recommendations):
-            action_id = f"action_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{i}"
-            
-            # Determine if approval is required
-            requires_approval = (
-                rec.get("est_monthly_savings", 0) > self.approval_required_threshold or
-                rec.get("risk_level") in ["caution", "review_required"] or
-                not rec.get("automation_eligible", False)
-            )
-            
-            # Create execution plan based on recommendation type
-            plan = await self._create_plan_for_recommendation(action_id, rec, requires_approval)
-            if plan:
-                plans.append(plan)
+        risk_level = recommendation.get("risk_level", "safe")
+        estimated_savings = recommendation.get("est_monthly_savings", 0)
+        requires_approval = (
+            risk_level != "safe" or
+            estimated_savings >= self.approval_required_threshold
+        )
         
-        return plans
-    
-    async def _create_plan_for_recommendation(
-        self,
-        action_id: str,
-        recommendation: Dict[str, Any],
-        requires_approval: bool
-    ) -> Optional[ExecutionPlan]:
-        """Create execution plan for a specific recommendation."""
-        reason_code = recommendation.get("reason_code")
-        resource_id = recommendation.get("resource_id")
-        
-        if reason_code == "UNATTACHED_VOLUME":
-            return ExecutionPlan(
-                action_id=action_id,
-                resource_id=resource_id,
-                action_type="delete_unattached_volume",
-                estimated_savings=recommendation.get("est_monthly_savings", 0),
-                risk_level=recommendation.get("risk_level", "caution"),
-                requires_approval=requires_approval,
-                pre_checks=[
-                    "Verify volume is truly unattached",
-                    "Check volume age > 30 days",
-                    "Confirm no recent snapshots needed"
-                ],
-                execution_steps=[
-                    "Create final snapshot",
-                    "Tag snapshot with retention info", 
-                    "Delete volume",
-                    "Update cost tracking"
-                ],
-                rollback_steps=[
-                    "Restore volume from snapshot",
-                    "Re-attach if needed"
-                ],
-                simulation_mode=self.simulation_mode
-            )
-        
-        elif reason_code == "IDLE_COMPUTE":
-            state = recommendation.get("why_detected", "").lower()
-            if "stopped" in state:
-                return ExecutionPlan(
-                    action_id=action_id,
-                    resource_id=resource_id,
-                    action_type="terminate_stopped_instance",
-                    estimated_savings=recommendation.get("est_monthly_savings", 0),
-                    risk_level=recommendation.get("risk_level", "caution"),
-                    requires_approval=requires_approval,
-                    pre_checks=[
-                        "Verify instance stopped > 7 days",
-                        "Check for attached EBS volumes",
-                        "Confirm no auto-scaling dependencies"
-                    ],
-                    execution_steps=[
-                        "Create AMI backup",
-                        "Detach and preserve EBS volumes",
-                        "Terminate instance",
-                        "Update security groups if needed"
-                    ],
-                    rollback_steps=[
-                        "Launch new instance from AMI",
-                        "Re-attach volumes",
-                        "Restore configuration"
-                    ],
-                    simulation_mode=self.simulation_mode
-                )
-        
-        elif reason_code == "UNUSED_ELASTIC_IP":
-            return ExecutionPlan(
-                action_id=action_id,
-                resource_id=resource_id,
-                action_type="release_elastic_ip",
-                estimated_savings=recommendation.get("est_monthly_savings", 0),
-                risk_level="safe",
-                requires_approval=False,  # Safe action
-                pre_checks=[
-                    "Confirm IP not associated",
-                    "Check for DNS records pointing to IP",
-                    "Verify no pending associations"
-                ],
-                execution_steps=[
-                    "Document IP for potential future use",
-                    "Release Elastic IP",
-                    "Update cost tracking"
-                ],
-                rollback_steps=[
-                    "Allocate new Elastic IP",
-                    "Update any dependent resources"
-                ],
-                simulation_mode=self.simulation_mode
-            )
-        
-        elif reason_code == "NO_LIFECYCLE_POLICY":
-            return ExecutionPlan(
-                action_id=action_id,
-                resource_id=resource_id,
-                action_type="add_s3_lifecycle",
-                estimated_savings=recommendation.get("est_monthly_savings", 0),
-                risk_level="safe",
-                requires_approval=False,
-                pre_checks=[
-                    "Analyze bucket contents and access patterns",
-                    "Identify appropriate transition rules",
-                    "Verify bucket permissions"
-                ],
-                execution_steps=[
-                    "Create lifecycle policy",
-                    "Apply transition rules (30 days to IA, 90 days to Glacier)",
-                    "Set expiration for incomplete uploads",
-                    "Monitor for 7 days"
-                ],
-                rollback_steps=[
-                    "Remove lifecycle policy",
-                    "Restore objects if needed"
-                ],
-                simulation_mode=self.simulation_mode
-            )
-        
-        # Add more plan types for other recommendation codes...
-        
-        return None
+        return ExecutionPlan(
+            action_id=action_id,
+            resource_id=recommendation.get("resource_id", "unknown"),
+            action_type=recommendation.get("recommended_action", "unknown_action"),
+            estimated_savings=estimated_savings,
+            risk_level=risk_level,
+            requires_approval=requires_approval,
+            pre_checks=recommendation.get("pre_checks", []),
+            execution_steps=recommendation.get("execution_steps", []),
+            rollback_steps=recommendation.get("rollback_steps", []),
+            simulation_mode=self.simulation_mode
+        )
     
     async def _execute_safe_actions(self, plans: List[ExecutionPlan]) -> List[Dict[str, Any]]:
         """Execute safe actions that don't require approval."""
@@ -419,262 +301,123 @@ class ExecutorAgent(BaseAgent):
                     results["all_passed"] = False
                     results["failures"].append(f"Failed to verify Elastic IP: {str(e)}")
             
-            # Add more pre-checks for other action types...
+            elif plan.action_type == "add_s3_lifecycle":
+                s3 = self.aws_session.client('s3')
+                bucket_name = plan.resource_id
+                try:
+                    s3.get_bucket_versioning(Bucket=bucket_name)
+                    results["checks"].append("Bucket reachable")
+                except Exception as e:
+                    results["all_passed"] = False
+                    results["failures"].append(f"Bucket unreachable: {str(e)}")
             
         except Exception as e:
             results["all_passed"] = False
-            results["failures"].append(f"Pre-check error: {str(e)}")
+            results["failures"].append(f"Pre-check exception: {str(e)}")
         
         return results
     
-    async def _simulate_action(self, plan: ExecutionPlan) -> Dict[str, Any]:
-        """Simulate action execution without making real changes."""
-        self.logger.info("Simulating action", action_id=plan.action_id, type=plan.action_type)
-        
-        # Simulate different success rates based on action type
-        success_probability = {
-            "delete_unattached_volume": 0.95,
-            "release_elastic_ip": 0.98,
-            "add_s3_lifecycle": 0.90,
-            "terminate_stopped_instance": 0.85
-        }.get(plan.action_type, 0.80)
-        
-        # Simulate execution time
-        await asyncio.sleep(1)  # Simulate processing time
-        
-        # Random success/failure for simulation
-        import random
-        success = random.random() < success_probability
-        
-        if success:
-            return {
-                "success": True,
-                "savings": plan.estimated_savings,
-                "message": f"Simulated {plan.action_type} for {plan.resource_id}",
-                "simulation": True
-            }
-        else:
-            return {
-                "success": False,
-                "error": f"Simulated failure for {plan.action_type}",
-                "needs_rollback": False,
-                "simulation": True
-            }
-    
     async def _perform_real_action(self, plan: ExecutionPlan) -> Dict[str, Any]:
-        """Perform real action execution (when not in simulation mode)."""
+        """Perform the actual AWS action."""
         self.logger.warning("Real action execution", action_id=plan.action_id, type=plan.action_type)
         
         try:
             if plan.action_type == "delete_unattached_volume":
-                return await self._delete_volume(plan.resource_id)
+                ec2 = self.aws_session.client('ec2')
+                ec2.delete_volume(VolumeId=plan.resource_id)
+                return {"success": True, "savings": plan.estimated_savings}
+            
             elif plan.action_type == "release_elastic_ip":
-                return await self._release_elastic_ip(plan.resource_id)
+                ec2 = self.aws_session.client('ec2')
+                ec2.release_address(PublicIp=plan.resource_id)
+                return {"success": True, "savings": plan.estimated_savings}
+            
             elif plan.action_type == "add_s3_lifecycle":
-                return await self._add_s3_lifecycle(plan.resource_id)
-            elif plan.action_type == "terminate_stopped_instance":
-                return await self._terminate_instance(plan.resource_id)
+                s3 = self.aws_session.client('s3')
+                lifecycle_config = {
+                    'Rules': [
+                        {
+                            'ID': 'CostOptimizationLifecycleRule',
+                            'Status': 'Enabled',
+                            'Filter': {'Prefix': ''},
+                            'Transitions': [
+                                {'Days': 30, 'StorageClass': 'STANDARD_IA'},
+                                {'Days': 90, 'StorageClass': 'GLACIER'}
+                            ],
+                            'NoncurrentVersionTransitions': [
+                                {'NoncurrentDays': 30, 'StorageClass': 'STANDARD_IA'}
+                            ],
+                            'Expiration': {'Days': 365}
+                        }
+                    ]
+                }
+                s3.put_bucket_lifecycle_configuration(
+                    Bucket=plan.resource_id,
+                    LifecycleConfiguration=lifecycle_config
+                )
+                return {"success": True, "savings": plan.estimated_savings}
+            
             else:
                 return {"success": False, "error": f"Unknown action type: {plan.action_type}"}
-                
+        
+        except ClientError as e:
+            error_code = e.response['Error']['Code']
+            if error_code == 'AccessDenied':
+                return {"success": False, "error": "AWS access denied", "needs_rollback": False}
+            return {"success": False, "error": str(e), "needs_rollback": False}
         except Exception as e:
-            return {"success": False, "error": str(e), "needs_rollback": True}
+            return {"success": False, "error": str(e), "needs_rollback": False}
     
-    async def _delete_volume(self, volume_id: str) -> Dict[str, Any]:
-        """Delete an unattached EBS volume."""
-        try:
-            ec2 = self.aws_session.client('ec2')
-            
-            # Create snapshot first
-            snapshot_response = ec2.create_snapshot(
-                VolumeId=volume_id,
-                Description=f"Backup before deletion by cost optimizer on {datetime.now().isoformat()}"
-            )
-            snapshot_id = snapshot_response['SnapshotId']
-            
-            # Wait a moment for snapshot to initialize
-            await asyncio.sleep(5)
-            
-            # Delete volume
-            ec2.delete_volume(VolumeId=volume_id)
-            
-            return {
-                "success": True,
-                "message": f"Volume {volume_id} deleted, snapshot {snapshot_id} created",
-                "snapshot_id": snapshot_id
-            }
-            
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-    
-    async def _release_elastic_ip(self, public_ip: str) -> Dict[str, Any]:
-        """Release an unused Elastic IP."""
-        try:
-            ec2 = self.aws_session.client('ec2')
-            
-            # Get allocation ID
-            response = ec2.describe_addresses(PublicIps=[public_ip])
-            allocation_id = response['Addresses'][0]['AllocationId']
-            
-            # Release the IP
-            ec2.release_address(AllocationId=allocation_id)
-            
-            return {
-                "success": True,
-                "message": f"Elastic IP {public_ip} released",
-                "savings": 3.50  # Monthly savings
-            }
-            
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-    
-    async def _add_s3_lifecycle(self, bucket_name: str) -> Dict[str, Any]:
-        """Add lifecycle policy to S3 bucket."""
-        try:
-            s3 = self.aws_session.client('s3')
-            
-            lifecycle_config = {
-                'Rules': [
-                    {
-                        'ID': 'CostOptimizerRule',
-                        'Status': 'Enabled',
-                        'Filter': {'Prefix': ''},
-                        'Transitions': [
-                            {
-                                'Days': 30,
-                                'StorageClass': 'STANDARD_IA'
-                            },
-                            {
-                                'Days': 90,
-                                'StorageClass': 'GLACIER'
-                            }
-                        ],
-                        'AbortIncompleteMultipartUpload': {
-                            'DaysAfterInitiation': 7
-                        }
-                    }
-                ]
-            }
-            
-            s3.put_bucket_lifecycle_configuration(
-                Bucket=bucket_name,
-                LifecycleConfiguration=lifecycle_config
-            )
-            
-            return {
-                "success": True,
-                "message": f"Lifecycle policy added to bucket {bucket_name}",
-                "policy": lifecycle_config
-            }
-            
-        except Exception as e:
-            return {"success": False, "error": str(e)}
-    
-    async def _terminate_instance(self, instance_id: str) -> Dict[str, Any]:
-        """Terminate a stopped EC2 instance."""
-        try:
-            ec2 = self.aws_session.client('ec2')
-            
-            # Create AMI backup first
-            ami_response = ec2.create_image(
-                InstanceId=instance_id,
-                Name=f"backup-{instance_id}-{datetime.now().strftime('%Y%m%d-%H%M%S')}",
-                Description=f"Backup before termination by cost optimizer"
-            )
-            ami_id = ami_response['ImageId']
-            
-            # Terminate instance
-            ec2.terminate_instances(InstanceIds=[instance_id])
-            
-            return {
-                "success": True,
-                "message": f"Instance {instance_id} terminated, AMI {ami_id} created",
-                "ami_id": ami_id
-            }
-            
-        except Exception as e:
-            return {"success": False, "error": str(e)}
+    async def _simulate_action(self, plan: ExecutionPlan) -> Dict[str, Any]:
+        """Simulate action execution without making changes."""
+        await asyncio.sleep(0.5)
+        return {
+            "success": True,
+            "savings": plan.estimated_savings,
+            "simulation": True,
+            "message": "Simulated execution"
+        }
     
     async def _perform_rollback(self, plan: ExecutionPlan) -> Dict[str, Any]:
-        """Perform rollback steps if action failed."""
-        self.logger.warning("Performing rollback", action_id=plan.action_id)
+        """Attempt to rollback an action if needed."""
+        self.logger.warning("Attempting rollback", action_id=plan.action_id)
         
         try:
-            # Implementation depends on action type and what was partially completed
-            # For now, return success to indicate rollback attempt was made
-            return {"success": True, "message": "Rollback completed"}
+            if plan.action_type == "delete_unattached_volume":
+                ec2 = self.aws_session.client('ec2')
+                # For rollback, we would need snapshot ID, so this is limited
+                return {"success": False, "error": "Rollback not supported for volume deletion"}
+            
+            elif plan.action_type == "add_s3_lifecycle":
+                s3 = self.aws_session.client('s3')
+                s3.delete_bucket_lifecycle(Bucket=plan.resource_id)
+                return {"success": True}
+            
         except Exception as e:
             return {"success": False, "error": str(e)}
-    
-    async def _request_approvals(self, plans: List[ExecutionPlan]) -> List[Dict[str, Any]]:
-        """Request human approval for higher-risk actions."""
-        approval_results = []
         
-        for plan in plans:
-            # Store in pending approvals
-            self.pending_approvals[plan.action_id] = plan
-            
-            approval_request = {
-                "action_id": plan.action_id,
-                "resource_id": plan.resource_id,
-                "action_type": plan.action_type,
-                "estimated_savings": plan.estimated_savings,
-                "risk_level": plan.risk_level,
-                "execution_plan": plan.to_dict(),
-                "requested_at": datetime.now(timezone.utc).isoformat(),
-                "status": "pending_approval"
-            }
-            
-            approval_results.append(approval_request)
-            
-            # Store approval request
-            self.memory.append_to_history("approval_requests", approval_request)
-        
-        # Notify via communication system
-        if approval_results:
-            await self.communicate(
-                f"Requesting approval for {len(approval_results)} high-risk cost optimization actions",
-                target_agent="orchestrator_agent"
-            )
-        
-        return approval_results
+        return {"success": False, "error": "Rollback not implemented"}
     
     async def approve_action(self, action_id: str, approved: bool) -> Dict[str, Any]:
-        """Process approval response for a pending action."""
+        """Approve or reject an action requiring approval."""
         if action_id not in self.pending_approvals:
-            return {"error": "Action not found in pending approvals"}
+            return {"error": "Action not found"}
         
-        plan = self.pending_approvals[action_id]
+        plan = self.pending_approvals.pop(action_id)
         
-        if approved:
-            # Execute the approved action
-            result = await self._execute_plan(plan)
-            del self.pending_approvals[action_id]
-            
-            self.memory.append_to_history("approved_actions", {
-                "action_id": action_id,
-                "approved_at": datetime.now(timezone.utc).isoformat(),
-                "result": result
-            })
-            
-            return {"status": "approved_and_executed", "result": result}
-        else:
-            # Cancel the action
-            del self.pending_approvals[action_id]
-            
-            self.memory.append_to_history("rejected_actions", {
-                "action_id": action_id,
-                "rejected_at": datetime.now(timezone.utc).isoformat()
-            })
-            
+        if not approved:
+            self.logger.info("Action rejected", action_id=action_id)
             return {"status": "rejected"}
+        
+        plan.simulation_mode = self.simulation_mode
+        result = await self._execute_plan(plan)
+        return result
     
     def get_pending_approvals(self) -> List[Dict[str, Any]]:
         """Get list of actions pending approval."""
         return [plan.to_dict() for plan in self.pending_approvals.values()]
     
     async def set_simulation_mode(self, enabled: bool) -> None:
-        """Enable or disable simulation mode."""
+        """Update simulation mode for the executor."""
         self.simulation_mode = enabled
-        self.memory.store("simulation_mode", enabled)
         self.logger.info("Simulation mode updated", enabled=enabled)
